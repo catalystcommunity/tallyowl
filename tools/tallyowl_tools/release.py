@@ -459,6 +459,10 @@ def stamp_release(root: Path = REPOSITORY_ROOT) -> int:
                 "stamped and nothing is published."
             )
 
+        tested = os.environ.get("REACTORCIDE_SHA")
+        if tested and _git_head(root) != tested:
+            raise ToolFailed("VCSStar main advanced beyond the tested release commit.")
+
     plan = release_plan(root)
     plan["base"] = _git_head(root) if releasing else ""
     (artifacts / MARKER).write_text(json.dumps(plan, indent=2) + "\n")
@@ -760,7 +764,9 @@ GRANTS = (
     ("IMAGE_PATH", "the image path inside that registry"),
     ("REGISTRY_USER", "the registry push grant, `catalystcommunity/registry:user`"),
     ("REGISTRY_PASSWORD", "the registry push grant, `catalystcommunity/registry:password`"),
-    ("GITHUB_PAT", "the git and release grant, `catalystcommunity/ci:githubpat`"),
+    ("VCSSTAR_GIT_TOKEN", "the TallyOwl repository writer"),
+    ("CHARTS_VCSSTAR_GIT_TOKEN", "the charts repository writer"),
+    ("GITHUB_PAT", "the GitHub release grant, `catalystcommunity/ci:githubpat`"),
     ("CHARTS_REPO", "the chart repository the packaged charts are added to"),
     ("NPM_TOKEN", "the npmjs staging grant, `catalystcommunity/ci:npmpublish`"),
 )

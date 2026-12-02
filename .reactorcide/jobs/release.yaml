@@ -41,5 +41,7 @@ environment:
   CHARTS_REPO: "catalystcommunity/charts"
   REGISTRY_USER: "${secret:catalystcommunity/registry:user}"
   REGISTRY_PASSWORD: "${secret:catalystcommunity/registry:password}"
+  VCSSTAR_GIT_TOKEN: "${secret:catalystcommunity/tallyowl/release:git}"
+  CHARTS_VCSSTAR_GIT_TOKEN: "${secret:catalystcommunity/tallyowl/charts-publisher:git}"
   GITHUB_PAT: "${secret:catalystcommunity/ci:githubpat}"
   NPM_TOKEN: "${secret:catalystcommunity/ci:npmpublish}"

@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable, Dict, List
 
@@ -133,29 +134,55 @@ GRANTS = (
     ("IMAGE_PATH", "the image path inside that registry"),
     ("REGISTRY_USER", "the registry push grant, `catalystcommunity/registry:user`"),
     ("REGISTRY_PASSWORD", "the registry push grant, `catalystcommunity/registry:password`"),
-    ("GITHUB_PAT", "the git and release grant, `catalystcommunity/ci:githubpat`"),
+    ("VCSSTAR_GIT_TOKEN", "the TallyOwl repository writer"),
+    ("CHARTS_VCSSTAR_GIT_TOKEN", "the charts repository writer"),
+    ("GITHUB_PAT", "the GitHub release grant, `catalystcommunity/ci:githubpat`"),
     ("CHARTS_REPO", "the chart repository the packaged charts are added to"),
     ("NPM_TOKEN", "the npmjs staging grant, `catalystcommunity/ci:npmpublish`"),
 )
 
 
-def _git_credentials(code_dir: Path, token: str) -> None:
-    """Let git push as the CI identity, without the token in an argument list.
+def _configure_native_writer(checkout: Path, repository: str, variable: str) -> None:
+    """Give Git the credential for this checkout only."""
+    url = f"https://vcsstar.catalystsquad.com/{repository}.git"
+    if not os.environ.get(variable):
+        raise RuntimeError(f"Missing {variable}")
+    for flags in ([], ["--push"]):
+        origin = subprocess.check_output(
+            ["git", "remote", "get-url", *flags, "--all", "origin"], cwd=checkout, text=True,
+        )
+        if origin.splitlines() != [url]:
+            raise RuntimeError(f"Expected the VCSStar origin for {repository}")
+    helper = f"""!f() {{ if test "$1" = get; then printf 'username=git\\npassword=%s\\n' "${variable}"; fi; }}; f"""
+    for args in (
+        ["user.name", "catalystcommunityci"],
+        ["user.email", "ci@catalystcommunity.org"],
+        ["credential.useHttpPath", "true"],
+        ["http.followRedirects", "false"],
+        ["--replace-all", f"credential.{url}.helper", ""],
+        ["--add", f"credential.{url}.helper", helper],
+    ):
+        subprocess.run(["git", "config", "--local", *args], cwd=checkout, check=True)
 
-    A credential file is read by git itself. A token inside a remote URL shows
-    up in `git remote -v`, in the process table, and in an error message.
 
-    The helper is configured **globally**, because a release touches two
-    repositories: this one, and the charts repository it clones into a
-    temporary directory. A per-repository helper is not read by the clone, and
-    the push there would then stop for a username nobody can type.
-    """
-    credentials = Path.home() / ".git-credentials"
-    credentials.write_text(f"https://x-access-token:{token}@github.com\n")
-    credentials.chmod(0o600)
-    _run(["git", "config", "--global", "credential.helper", "store"], cwd=code_dir)
-    _run(["git", "config", "--global", "user.name", "catalystcommunityci"], cwd=code_dir)
-    _run(["git", "config", "--global", "user.email", "ci@catalystcommunity.org"], cwd=code_dir)
+def _wait_for_github_tag(repository: str, tag: str) -> None:
+    ref = f"refs/tags/{tag}"
+    def read(host: str) -> list[str]:
+        return subprocess.check_output(
+            ["git", "ls-remote", "--refs", f"https://{host}/{repository}.git", ref],
+            text=True,
+        ).split()
+    native = read("vcsstar.catalystsquad.com")
+    if len(native) != 2 or native[1] != ref:
+        raise RuntimeError(f"Missing VCSStar tag {tag}")
+    deadline = time.monotonic() + 45 * 60
+    while True:
+        github = read("github.com")
+        if github == native:
+            return
+        if github or time.monotonic() >= deadline:
+            raise RuntimeError(f"GitHub does not have {tag} at the VCSStar commit")
+        time.sleep(15)
 
 
 def release(code_dir: Path) -> None:
@@ -196,7 +223,13 @@ def release(code_dir: Path) -> None:
     artifacts = Path(os.environ.get("RC_ARTIFACT_DIR", code_dir / "dist"))
 
     # 1. Stamp the version. No commit, no tag, no push.
-    _git_credentials(code_dir, values["GITHUB_PAT"])
+    repository = "catalystcommunity/tallyowl"
+    if os.environ.get("REACTORCIDE_CI_SOURCE_URL") != f"https://vcsstar.catalystsquad.com/{repository}.git":
+        raise RuntimeError("Expected TallyOwl CI from VCSStar")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=code_dir, text=True).strip()
+    if head != os.environ.get("REACTORCIDE_SHA"):
+        raise RuntimeError("Unexpected TallyOwl release revision")
+    _configure_native_writer(code_dir, repository, "VCSSTAR_GIT_TOKEN")
     os.environ["TALLYOWL_RELEASE"] = "1"
     _tools(code_dir, "release", "stamp")
 
@@ -280,11 +313,11 @@ def release(code_dir: Path) -> None:
     # 6. Publish what the tag names. Each of these is repeatable if it fails:
     #    the release page takes an upload, and the charts repository takes
     #    another commit.
-    repository = os.environ.get("REACTORCIDE_REPO", "CatalystCommunity/tallyowl")
+    _wait_for_github_tag(repository, tag)
     assets = [str(asset) for asset in [*binaries, *checksums, *charts]]
     made = _run(
         [
-            gh, "release", "create", tag,
+            gh, "release", "create", tag, "--verify-tag",
             "--repo", repository,
             "--title", tag,
             "--notes", f"TallyOwl {version}. See docs/RELEASE_NOTES.md.",
@@ -303,11 +336,14 @@ def release(code_dir: Path) -> None:
         )
 
     charts_repo = values["CHARTS_REPO"]
+    if charts_repo != "catalystcommunity/charts":
+        raise RuntimeError("Expected the charts repository")
     checkout = Path(tempfile.mkdtemp())
     _run(
-        ["git", "clone", "--depth", "1", f"https://github.com/{charts_repo}.git", str(checkout)],
+        ["git", "clone", "--depth", "1", f"https://vcsstar.catalystsquad.com/{charts_repo}.git", str(checkout)],
         cwd=code_dir,
     )
+    _configure_native_writer(checkout, charts_repo, "CHARTS_VCSSTAR_GIT_TOKEN")
     for chart in charts:
         shutil.copy(chart, checkout / chart.name)
     _run(["git", "add", *[chart.name for chart in charts]], cwd=checkout)

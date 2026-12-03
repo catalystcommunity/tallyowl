@@ -13,7 +13,7 @@ release job changes that heading to the version and the date of the release
 (`./tools.sh release stamp`). Do not write a version in the heading: the
 release job computes the version from the commits.
 
-## Not released yet
+## 0.5.2 — 2026-12-03
 
 - Release jobs now write version commits, tags, and Helm charts through VCSStar.
 

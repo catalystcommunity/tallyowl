@@ -277,10 +277,12 @@ fn serve_one(
     };
 
     let path = request.path.as_str();
-    // The callback route is the document again: the browser lands here with the
-    // token in the query string, and the document completes the sign-in over
-    // the carrier. The route exists so that `linkkeys.callbackUrl` has a server
-    // behind it rather than a 404.
+    // The callback route is the document again. The person's LinkKeys domain
+    // sends the browser here with a form `POST`, because the token is too large
+    // for a URL. A page cannot read the body it was loaded with, so the
+    // document carries the token back, and completes the sign-in over the
+    // carrier. A `GET` still answers: a LinkKeys server from before the form
+    // puts the token in the query string.
     let is_callback = path == settings.callback_path;
 
     match (request.method.as_str(), path) {
@@ -333,7 +335,18 @@ fn serve_one(
                 &mut stream,
                 200,
                 "text/html; charset=utf-8",
-                &document(&settings.callback_path),
+                &document(&settings.callback_path, None),
+            );
+        }
+        ("POST", _) if is_callback => {
+            let token = std::str::from_utf8(&request.body)
+                .ok()
+                .and_then(|body| linkkeys_local_rp::form_field(body, "encrypted_token"));
+            let _ = write_response(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                &document(&settings.callback_path, token.as_deref()),
             );
         }
         _ => {
@@ -671,11 +684,17 @@ fn json_text(value: &str) -> String {
 /// to assume `/sign-in/callback`, and an installation that set
 /// `dashboard.callbackPath` to anything else had every sign-in refused with
 /// "That is not this installation's sign-in address".
-fn document(callback_path: &str) -> Vec<u8> {
-    let callback_path = callback_path
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;");
+///
+/// On a callback it also carries the token that the browser posted. The token
+/// is of no use without the login ID that the tab holds.
+fn document(callback_path: &str, encrypted_token: Option<&str>) -> Vec<u8> {
+    let callback_path = attribute(callback_path);
+    let token = encrypted_token.map_or(String::new(), |token| {
+        format!(
+            "<meta name=\"tallyowl-encrypted-token\" content=\"{}\">\n",
+            attribute(token)
+        )
+    });
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -683,7 +702,7 @@ fn document(callback_path: &str) -> Vec<u8> {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="tallyowl-callback-path" content="{callback_path}">
-<meta name="color-scheme" content="light dark">
+{token}<meta name="color-scheme" content="light dark">
 <title>TallyOwl</title>
 <link rel="icon" href="/assets/app/owl.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/app/dashboard.css">
@@ -696,6 +715,13 @@ fn document(callback_path: &str) -> Vec<u8> {
 "#
     )
     .into_bytes()
+}
+
+/// Escape text for a quoted HTML attribute value.
+fn attribute(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
 }
 
 #[cfg(test)]
@@ -810,7 +836,7 @@ mod tests {
     fn the_document_links_the_stylesheet_from_this_origin() {
         // The content security policy is `default-src 'self'`, so the style
         // can only arrive as a file from the bundle.
-        let page = String::from_utf8(document("/sign-in/callback")).expect("text");
+        let page = String::from_utf8(document("/sign-in/callback", None)).expect("text");
         assert!(page.contains(r#"href="/assets/app/dashboard.css""#));
         assert!(page.contains(r#"src="/assets/app/dashboard.js""#));
         assert!(!page.contains("<style"));
@@ -949,6 +975,41 @@ mod tests {
             reply.contains(r#"<meta name="tallyowl-callback-path" content="/auth/return">"#),
             "{reply}"
         );
+    }
+
+    #[test]
+    fn a_posted_callback_gives_its_token_to_the_document() {
+        let server = surface(Limits::default());
+        let post = |path: &str, body: &str| {
+            let mut client = TcpStream::connect(server.local_address()).expect("connects");
+            client
+                .write_all(
+                    format!(
+                        "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .expect("writes");
+            reply_to(client)
+        };
+        let reply = post("/auth/return", "x=1&encrypted_token=ab-_c");
+        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        assert!(
+            reply.contains(r#"<meta name="tallyowl-encrypted-token" content="ab-_c">"#),
+            "{reply}"
+        );
+
+        // Any page can post here, so the value is text and never markup.
+        let reply = post("/auth/return", "encrypted_token=%22%3E%3Cscript%3E%26");
+        assert!(
+            reply.contains(r#"content="&quot;>&lt;script>&amp;">"#),
+            "{reply}"
+        );
+
+        // No token is the page and nothing more. No other path takes a form.
+        assert!(!post("/auth/return", "x=1").contains("tallyowl-encrypted-token"));
+        assert!(post("/", "encrypted_token=a").starts_with("HTTP/1.1 404 "));
     }
 
     #[test]

@@ -695,8 +695,14 @@ BeginLoginRequest = {
 }
 
 BeginLoginResponse = {
-    ;; Send the browser here.
+    ;; Send the browser here. When `signed_request` is present, send it with a
+    ;; form `POST`; the address has no query. A signed request has post-quantum
+    ;; keys and signatures, and it is too large for a URL.
     redirect_url: text .size (1..4096),
+    ;; The value of the form field `signed_request`.
+    ? signed_request: text .size (1..65536),
+    ;; The value of the form field `username`, when the person typed a name.
+    ? username: text .size (1..253),
     ;; Give this back with the callback. It names the pending login, and it is
     ;; not a credential: completing still needs what the callback carried.
     login_id: text .size (1..64),
@@ -705,7 +711,7 @@ BeginLoginResponse = {
 
 CompleteLoginRequest = {
     login_id: text .size (1..64),
-    ;; The `encrypted_token` query parameter's raw value.
+    ;; The raw value of the `encrypted_token` form field of the callback.
     encrypted_token: text .size (1..65536),
     ;; The whole URL the callback actually arrived at. The SDK compares it with
     ;; the signed payload, so a login cannot be completed against a different

@@ -617,7 +617,7 @@ pub const SCHEMA: &[Setting] = &[
         path: "linkkeys.rp.fingerprints",
         kind: Kind::TextList,
         default: "",
-        help: "The SHA-256 fingerprints of the RP server's Ed25519 keys, in `domain` mode: the `fp=` values of its `_linkkeys` DNS record. The head refuses a server whose key is not in this list. Add the new fingerprint here before the server rotates its key.",
+        help: "The SHA-256 fingerprints of the RP server's signing keys, in `domain` mode: the `fp=` values of its `_linkkeys` DNS record. The head refuses a server that does not prove one of these keys. Add the new fingerprint here before the server rotates its key.",
         example: "3f2a…,9c41…",
     },
     Setting {

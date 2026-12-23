@@ -661,9 +661,11 @@ type BeginLoginRequest struct {
 
 // BeginLoginResponse represents a structured data type
 type BeginLoginResponse struct {
-	RedirectUrl string    `json:"redirect_url" yaml:"redirect_url"`
-	LoginId     string    `json:"login_id" yaml:"login_id"`
-	ExpiresAt   Timestamp `json:"expires_at" yaml:"expires_at"`
+	RedirectUrl   string    `json:"redirect_url" yaml:"redirect_url"`
+	SignedRequest *string   `json:"signed_request,omitempty" yaml:"signed_request,omitempty"`
+	Username      *string   `json:"username,omitempty" yaml:"username,omitempty"`
+	LoginId       string    `json:"login_id" yaml:"login_id"`
+	ExpiresAt     Timestamp `json:"expires_at" yaml:"expires_at"`
 }
 
 // CompleteLoginRequest represents a structured data type

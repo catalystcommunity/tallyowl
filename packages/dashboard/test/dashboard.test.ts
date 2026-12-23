@@ -18,6 +18,7 @@ import { RpcRequest, RpcResponse } from "../../../.deps/csilgen/transports/types
 import {
   CsilDecimal,
   fromBeginLoginRequestCbor,
+  fromCompleteLoginRequestCbor,
   fromQueryNodeBoxCbor,
   fromQueryRequestCbor,
   toBeginLoginResponseCbor,
@@ -290,7 +291,9 @@ test("a callback completes a sign-in exactly once", async () => {
       return RpcResponse.ok(
         "BeginLoginResponse",
         toBeginLoginResponseCbor({
-          redirectUrl: "https://linkkeys.example/authorize?x=1",
+          redirectUrl: "https://linkkeys.example/auth/authorize",
+          signedRequest: "SIGNED",
+          username: "alice",
           loginId: "login-1",
           expiresAt: 1,
         }),
@@ -309,23 +312,37 @@ test("a callback completes a sign-in exactly once", async () => {
   const control = new Control({ fetch });
   const held = storage();
 
-  const redirect = await signIn.begin(
+  const departure = await signIn.begin(
     control,
     held,
     "example.com",
     "https://tallyowl.example/sign-in/callback",
   );
-  assert.equal(redirect, "https://linkkeys.example/authorize?x=1");
+  assert.deepEqual(departure, {
+    address: "https://linkkeys.example/auth/authorize",
+    fields: [
+      ["signed_request", "SIGNED"],
+      ["username", "alice"],
+    ],
+  });
 
-  const arrived = "https://tallyowl.example/sign-in/callback?encrypted_token=abc";
-  const completed = await signIn.complete(control, held, arrived);
+  const arrived = "https://tallyowl.example/sign-in/callback";
+  const completed = await signIn.complete(control, held, arrived, "abc");
+  const sent = seen.find((call) => call.op === "complete-login")!;
+  assert.equal(fromCompleteLoginRequestCbor(sent.payload).encryptedToken, "abc");
   assert.equal(completed?.sessionToken, "tows_new");
   assert.equal(control.session(), "tows_new", "the session is presented from now on");
 
   // Taken rather than read: the pending login is gone, so the same callback
   // cannot be replayed.
-  assert.equal(await signIn.complete(control, held, arrived), undefined);
+  assert.equal(await signIn.complete(control, held, arrived, "abc"), undefined);
   assert.equal(seen.filter((call) => call.op === "complete-login").length, 1);
+
+  // A LinkKeys server from before the form puts the token in the query.
+  await signIn.begin(control, held, "example.com", arrived);
+  await signIn.complete(control, held, `${arrived}?encrypted_token=q`);
+  const last = seen[seen.length - 1];
+  assert.equal(fromCompleteLoginRequestCbor(last.payload).encryptedToken, "q");
 });
 
 test("a page that is not a callback completes nothing", async () => {

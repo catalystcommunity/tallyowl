@@ -787,6 +787,8 @@ export interface BeginLoginRequest {
 
 export interface BeginLoginResponse {
   redirectUrl: string;
+  signedRequest?: string;
+  username?: string;
   loginId: string;
   expiresAt: Timestamp;
 }
@@ -1612,6 +1614,12 @@ export function validateBeginLoginRequest(value: BeginLoginRequest): string[] {
 export function validateBeginLoginResponse(value: BeginLoginResponse): string[] {
   const errors: string[] = [];
   if (value.redirectUrl.length < 1 || value.redirectUrl.length > 4096) errors.push("redirectUrl: length must be between 1 and 4096");
+  if (value.signedRequest !== undefined) {
+    if (value.signedRequest.length < 1 || value.signedRequest.length > 65536) errors.push("signedRequest: length must be between 1 and 65536");
+  }
+  if (value.username !== undefined) {
+    if (value.username.length < 1 || value.username.length > 253) errors.push("username: length must be between 1 and 253");
+  }
   if (value.loginId.length < 1 || value.loginId.length > 64) errors.push("loginId: length must be between 1 and 64");
   return errors;
 }

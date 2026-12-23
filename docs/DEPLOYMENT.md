@@ -467,8 +467,33 @@ In `domain` mode, `linkkeys.callbackUrl` must be an `https://` address on
 the RP domain or on a name under it. The person's LinkKeys server refuses a
 sign-in that returns to another address, and `config check` refuses it first.
 
+The RP server proves its domain key inside the TLS session. A proxy that ends
+TLS between the head and the RP server breaks this proof, and each sign-in
+fails. Send the TCP connection to the RP server without a change.
+
+The browser goes to the person's domain, and comes back to
+`linkkeys.callbackUrl`, with a form `POST`. A gateway in front of the dashboard
+must permit `POST` on the callback path, with a body of up to 1 MiB.
+
 When the RP server rotates its key, add the new fingerprint to
-`linkkeys.rp.fingerprints` before the rotation. When a sign-in fails, the
+`linkkeys.rp.fingerprints` before the rotation. The move of a LinkKeys server
+to post-quantum keys is such a rotation:
+
+1. Upgrade the RP server. It writes a transition record to its log. The record
+   has the old and the new `fp=` values.
+2. Upgrade TallyOwl, with the old and the new values in
+   `linkkeys.rp.fingerprints`.
+3. After the RP server says `POST-QUANTUM MIGRATION ACTIVE`, remove the old
+   values.
+
+This release of TallyOwl cannot call an RP server from before the post-quantum
+release of LinkKeys, and an earlier TallyOwl cannot call a later RP server.
+Sign-ins fail between step 1 and step 2. Sessions that exist continue.
+
+In `local` mode, the first sign-in after the upgrade makes a new identity,
+because no LinkKeys domain accepts the old keys. The head writes the new
+fingerprint to the log. Each domain must approve it before a person can sign
+in. When a sign-in fails, the
 browser shows one message. The head log line "A sign-in was refused" gives
 the cause.
 

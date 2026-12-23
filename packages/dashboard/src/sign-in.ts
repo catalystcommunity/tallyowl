@@ -79,6 +79,13 @@ export function forgetSession(storage: Storage): void {
   storage.removeItem(PENDING_KEY);
 }
 
+/// Where a sign-in sends the browser, and what it posts there.
+export interface Departure {
+  readonly address: string;
+  /// The form fields. Empty means a plain navigation to `address`.
+  readonly fields: readonly (readonly [name: string, value: string])[];
+}
+
 /// Begin a sign-in and return where to send the browser.
 ///
 /// The callback URL is the installation's configured one, and the head refuses
@@ -89,7 +96,7 @@ export async function begin(
   storage: Storage,
   userDomain: string,
   callbackUrl: string,
-): Promise<string> {
+): Promise<Departure> {
   const payload = await control.call(
     "begin-login",
     toBeginLoginRequestCbor({ userDomain, callbackUrl }),
@@ -98,10 +105,42 @@ export async function begin(
   // The login ID names the pending login and is not a credential: completing
   // it still needs what the callback carried.
   storage.setItem(PENDING_KEY, response.loginId);
-  return response.redirectUrl;
+  const fields: [string, string][] = [];
+  if (response.signedRequest !== undefined) {
+    fields.push(["signed_request", response.signedRequest]);
+    if (response.username !== undefined) fields.push(["username", response.username]);
+  }
+  return { address: response.redirectUrl, fields };
 }
 
-/// Finish a sign-in from the URL the callback arrived at.
+/// Send the browser to the person's domain.
+///
+/// The signed request is too large for a URL, so a form posts it. The browser
+/// goes with the form, as it does with a link.
+export function depart(departure: Departure): void {
+  if (departure.fields.length === 0) {
+    globalThis.location.assign(departure.address);
+    return;
+  }
+  const form = document.createElement("form");
+  form.setAttribute("method", "post");
+  form.setAttribute("action", departure.address);
+  for (const [name, value] of departure.fields) {
+    const input = document.createElement("input");
+    input.setAttribute("type", "hidden");
+    input.setAttribute("name", name);
+    input.setAttribute("value", value);
+    form.append(input);
+  }
+  document.body.append(form);
+  form.submit();
+}
+
+/// Finish a sign-in from what the callback carried.
+///
+/// `postedToken` is the token that the head wrote into the document, when the
+/// browser arrived with a form `POST`. A LinkKeys server from before the form
+/// puts the token in the query of `arrivedUrl`.
 ///
 /// Returns nothing when this is not a callback, so the entry point can call it
 /// on every load without deciding first.
@@ -109,9 +148,9 @@ export async function complete(
   control: Control,
   storage: Storage,
   arrivedUrl: string,
+  postedToken?: string,
 ): Promise<CompleteLoginResponse | undefined> {
-  const parsed = new URL(arrivedUrl);
-  const encryptedToken = parsed.searchParams.get("encrypted_token");
+  const encryptedToken = postedToken ?? new URL(arrivedUrl).searchParams.get("encrypted_token");
   const loginId = storage.getItem(PENDING_KEY);
   if (encryptedToken === null || loginId === null) return undefined;
 

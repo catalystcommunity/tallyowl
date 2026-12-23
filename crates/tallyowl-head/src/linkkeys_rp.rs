@@ -7,25 +7,23 @@
 //! TallyOwl holds only an API key that lets it call four operations of the `Rp`
 //! service, and never a private key.
 //!
-//! The connection is CSIL-RPC over TLS on the LinkKeys TCP port. A LinkKeys
-//! certificate is self-signed, so the trust anchor is the set of configured
-//! fingerprints of the server's Ed25519 key, not a certificate authority and
-//! not the host name. `linkkeys-rpc-client` builds that pinned TLS
-//! configuration; its own `send_request` refuses private addresses, which is
-//! right for a server's outbound calls and wrong here, because the RP server is
-//! usually reached by its in-cluster Service address.
+//! The connection is CSIL-RPC over TLS 1.3 on the LinkKeys TCP port. The server
+//! certificate is thrown away with each start and proves nothing. After the
+//! handshake the server signs a value that only this TLS session has, with a
+//! signing key of its domain. `linkkeys-rpc-client` checks that signature
+//! against the configured fingerprints before it sends a request, so the trust
+//! anchor is the fingerprints, not a certificate authority and not the host
+//! name. A proxy that ends TLS in front of the RP server breaks the proof.
+//!
+//! The client's own `send_request` refuses private addresses, which is right
+//! for a server's outbound calls and wrong here, because the RP server is
+//! usually reached by its in-cluster Service address. So this dials the socket
+//! itself.
 
-use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::time::Duration;
 
-use csilgen_transport::carrier::StreamCarrier;
-use csilgen_transport::rpc::RpcClient;
-
-/// The largest reply the head accepts from the RP server. The LinkKeys server
-/// and its own client use the same cap.
-const MAX_FRAME: usize = 1024 * 1024;
+use linkkeys_rpc_client::binding::BoundConnection;
 
 /// One deadline for each stage of a call. A sign-in waits on this, and a
 /// person is looking at the page.
@@ -41,7 +39,7 @@ pub trait RpCaller: Send + Sync {
     fn call(&self, op: &str, payload: Vec<u8>) -> Result<Vec<u8>, String>;
 }
 
-/// The RP server, over pinned TLS.
+/// The RP server, over TLS that its domain key proved.
 pub struct TcpRpCaller {
     address: String,
     fingerprints: Vec<String>,
@@ -94,20 +92,13 @@ impl RpCaller for TcpRpCaller {
                     .into(),
             );
         }
-        let config = linkkeys_rpc_client::tls::client_config(self.fingerprints.clone(), None)
-            .map_err(|e| format!("The TLS configuration for the RP server failed: {e}"))?;
-        let host = linkkeys_rpc_client::extract_hostname(&self.address).to_string();
-        let name = rustls::pki_types::ServerName::try_from(host)
-            .map_err(|e| format!("The RP server address is not a valid TLS name: {e}"))?;
-        let connection = rustls::ClientConnection::new(Arc::clone(&config), name)
-            .map_err(|e| format!("The TLS connection to the RP server failed: {e}"))?;
-        let stream = rustls::StreamOwned::new(connection, self.connect()?);
-
-        let carrier = StreamCarrier::with_max_frame(Pinned(stream), MAX_FRAME)
-            .map_err(|e| format!("The RP server connection failed: {e}"))?;
-        let mut client = RpcClient::new(carrier, false);
-        let reply = client
-            .call("Rp", op, payload, Some(self.api_key.clone()))
+        let host = linkkeys_rpc_client::extract_hostname(&self.address);
+        // TallyOwl holds no domain key, so it proves no domain. The API key is
+        // what the RP server knows it by.
+        let mut connection = BoundConnection::open(self.connect()?, host, &self.fingerprints, None)
+            .map_err(|e| format!("The connection to the RP server was not trusted: {e}"))?;
+        let reply = connection
+            .call("Rp", op, payload, Some(&self.api_key))
             .map_err(|e| format!("Rp/{op} failed: {e}"))?;
         reply_payload(op, reply.variant.as_deref(), reply.payload)
     }
@@ -132,34 +123,16 @@ fn reply_payload(op: &str, variant: Option<&str>, payload: Vec<u8>) -> Result<Ve
     }
 }
 
-/// The TLS stream, with a name that says why it is safe: the handshake checks
-/// the server key against the pinned fingerprints before a byte of the request
-/// is written.
-struct Pinned(rustls::StreamOwned<rustls::ClientConnection, TcpStream>);
-
-impl Read for Pinned {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
-impl Write for Pinned {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use csilgen_transport::rpc::{RpcRequest, RpcResponse};
     use liblinkkeys::generated::types::{RpError, RpErrorCode, RpSignRequest};
     use liblinkkeys::generated::{
         decode_rp_sign_response, encode_rp_error, encode_rp_sign_request,
     };
+    use linkkeys_rpc_client::binding::{answer_bind, DomainIdentity};
+    use std::io::{Read, Write};
 
     fn sign_request() -> Vec<u8> {
         encode_rp_sign_request(&RpSignRequest {
@@ -197,8 +170,75 @@ mod tests {
         assert!(failure.contains("linkkeys.rp.fingerprints"), "{failure}");
     }
 
+    /// The operation and the API key that a request carried.
+    type Seen = Option<(String, Option<String>)>;
+
+    /// An RP server on loopback that proves `identity` and answers one call.
+    /// It returns the operation and the API key it got, or nothing when the
+    /// client left after the proof.
+    fn rp_server(identity: DomainIdentity) -> (String, std::thread::JoinHandle<Seen>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let served = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let config =
+                linkkeys_rpc_client::tls::throwaway_server_config(&identity.domain).unwrap();
+            let mut stream =
+                rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
+            answer_bind(&mut stream, &identity).unwrap();
+            let mut length = [0u8; 4];
+            stream.read_exact(&mut length).ok()?;
+            let mut frame = vec![0u8; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut frame).ok()?;
+            let request = RpcRequest::decode(&frame).unwrap();
+            let reply = RpcResponse::ok("RpSignResponse", b"signed".to_vec())
+                .encode()
+                .unwrap();
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&reply).unwrap();
+            stream.flush().unwrap();
+            Some((request.op, request.auth))
+        });
+        (address, served)
+    }
+
+    fn domain_key() -> DomainIdentity {
+        let (public_key, seed) = liblinkkeys::crypto::generate_signing_keypair();
+        DomainIdentity {
+            domain: "home.example".into(),
+            algorithm: liblinkkeys::crypto::SigningAlgorithm::MlDsa65,
+            public_key,
+            private_key: seed.to_vec().into(),
+        }
+    }
+
+    #[test]
+    fn a_server_that_proves_a_configured_key_gets_the_request() {
+        let identity = domain_key();
+        let fingerprint = liblinkkeys::crypto::fingerprint(&identity.public_key);
+        let (address, served) = rp_server(identity);
+        // An operator can paste a fingerprint in uppercase.
+        let caller = TcpRpCaller::new(address, vec![fingerprint.to_uppercase()], "key".into());
+        assert_eq!(caller.call("sign-request", vec![1]).unwrap(), b"signed");
+        assert_eq!(
+            served.join().unwrap(),
+            Some(("sign-request".into(), Some("key".into())))
+        );
+    }
+
+    #[test]
+    fn a_server_that_proves_another_key_never_sees_the_api_key() {
+        let (address, served) = rp_server(domain_key());
+        let caller = TcpRpCaller::new(address, vec!["ab".repeat(32)], "key".into());
+        let failure = caller.call("sign-request", vec![1]).unwrap_err();
+        assert!(failure.contains("not trusted"), "{failure}");
+        assert_eq!(served.join().unwrap(), None);
+    }
+
     /// A deployed RP server signs a request for this API key. It checks the
-    /// key, its `api_access` relation, and the pinned TLS, end to end. Opt in:
+    /// key, its `api_access` relation, and the domain proof, end to end. Opt in:
     ///
     /// ```sh
     /// LIVE_RP_ADDRESS=127.0.0.1:4987 LIVE_RP_FINGERPRINTS=<fp>,<fp> \

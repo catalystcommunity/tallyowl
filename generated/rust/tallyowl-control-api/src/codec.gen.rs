@@ -4341,10 +4341,16 @@ pub fn decode_begin_login_request(csil_data: &[u8]) -> Result<BeginLoginRequest,
 fn csil_enc_begin_login_response(
     csil_v: &BeginLoginResponse,
 ) -> Result<CsilCborValue, CsilCborError> {
-    let mut csil_entries: Vec<(CsilCborValue, CsilCborValue)> = Vec::with_capacity(3);
+    let mut csil_entries: Vec<(CsilCborValue, CsilCborValue)> = Vec::with_capacity(5);
     csil_entries.push((cbor_text("login_id"), cbor_text(&csil_v.login_id)));
+    if let Some(csil_inner) = &csil_v.username {
+        csil_entries.push((cbor_text("username"), cbor_text(csil_inner)));
+    }
     csil_entries.push((cbor_text("expires_at"), cbor_int(csil_v.expires_at)));
     csil_entries.push((cbor_text("redirect_url"), cbor_text(&csil_v.redirect_url)));
+    if let Some(csil_inner) = &csil_v.signed_request {
+        csil_entries.push((cbor_text("signed_request"), cbor_text(csil_inner)));
+    }
     Ok(CsilCborValue::Map(csil_entries))
 }
 
@@ -4358,6 +4364,20 @@ fn csil_dec_begin_login_response(
         let csil_decode = cbor_as_text;
         csil_decode(csil_field)?
     };
+    let signed_request = match cbor_map_get(csil_root, "signed_request") {
+        Some(csil_field) => {
+            let csil_decode = cbor_as_text;
+            Some(csil_decode(csil_field)?)
+        }
+        None => None,
+    };
+    let username = match cbor_map_get(csil_root, "username") {
+        Some(csil_field) => {
+            let csil_decode = cbor_as_text;
+            Some(csil_decode(csil_field)?)
+        }
+        None => None,
+    };
     let login_id = {
         let csil_field = cbor_require(csil_root, "login_id")?;
         let csil_decode = cbor_as_text;
@@ -4370,6 +4390,8 @@ fn csil_dec_begin_login_response(
     };
     Ok(BeginLoginResponse {
         redirect_url,
+        signed_request,
+        username,
         login_id,
         expires_at,
     })

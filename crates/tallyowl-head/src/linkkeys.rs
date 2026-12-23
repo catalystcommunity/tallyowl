@@ -14,7 +14,7 @@
 //! - `domain`: the installation belongs to a home domain whose LinkKeys server
 //!   has its RP function on. That server is the relying party in the protocol.
 //!   It signs the request and decrypts the token, and the head calls it with an
-//!   API key over pinned TLS (`linkkeys_rp.rs`). A person's own domain sees the
+//!   API key over a bound TLS connection (`linkkeys_rp.rs`). A person's own domain sees the
 //!   home domain, which it can check in DNS like any other, so a sign-in needs
 //!   no approval there.
 //! - `local`: the installation has no domain, and its identity is a key it
@@ -35,7 +35,9 @@
 //!
 //! There is no key continuity in this protocol version: a new identity means a
 //! new fingerprint and re-approval at every LinkKeys domain. So this generates
-//! one and never rotates it on its own.
+//! one and never rotates it on its own. The one exception is an identity from
+//! before the post-quantum release of LinkKeys: no domain accepts its keys, so
+//! a new one replaces it.
 //!
 //! # The pending login, held between two calls and used once
 //!
@@ -70,13 +72,13 @@ use liblinkkeys::generated::{
     encode_rp_decrypt_request, encode_rp_sign_request, encode_rp_verify_request,
 };
 use linkkeys_local_rp::browser::{
-    build_browser_endpoint, resolve_browser_base, BROWSER_ROUTE_AUTHORIZE,
+    build_browser_form, resolve_browser_base, BrowserForm, BROWSER_ROUTE_AUTHORIZE,
+    SIGNED_REQUEST_FIELD, USERNAME_FIELD,
 };
 use linkkeys_local_rp::{
-    begin_local_login, complete_local_login, generate_local_rp_identity,
-    local_rp_identity_from_bytes, local_rp_identity_to_bytes, BeginLocalLoginConfig,
-    CompleteLocalLoginConfig, DnsResolver, GenerateLocalRpIdentityConfig, LocalRpKeyMaterial,
-    PendingLogin,
+    begin_local_login, complete_local_login, generate_local_rp_identity, load_local_rp_identity,
+    local_rp_identity_to_bytes, BeginLocalLoginConfig, CompleteLocalLoginConfig, DnsResolver,
+    GenerateLocalRpIdentityConfig, LocalRpKeyMaterial, PendingLogin,
 };
 use tallyowl_control_api::types::{
     BeginLoginRequest, BeginLoginResponse, CompleteLoginRequest, CompleteLoginResponse, Membership,
@@ -188,7 +190,8 @@ impl SignIn {
             });
     }
 
-    /// Start a sign-in and return the URL to send the browser to.
+    /// Start a sign-in and return the form the browser posts to the person's
+    /// domain.
     pub fn begin(&self, request: BeginLoginRequest) -> Result<BeginLoginResponse, TallyOwlError> {
         self.check_enabled()?;
         self.check_domain(&request.user_domain)?;
@@ -204,7 +207,7 @@ impl SignIn {
             ));
         }
 
-        let (redirect_url, encoded) = match self.settings.mode {
+        let (form, encoded) = match self.settings.mode {
             Mode::Domain => self.begin_domain(&request)?,
             Mode::Local => self.begin_local(&request)?,
         };
@@ -217,8 +220,16 @@ impl SignIn {
             .map_err(|e| TallyOwlError::internal(e.to_string()))?;
 
         self.count("begun");
+        let field = |name: &str| {
+            form.fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, value)| value.clone())
+        };
         Ok(BeginLoginResponse {
-            redirect_url,
+            signed_request: field(SIGNED_REQUEST_FIELD),
+            username: field(USERNAME_FIELD),
+            redirect_url: form.action,
             login_id,
             expires_at,
         })
@@ -229,7 +240,7 @@ impl SignIn {
     fn begin_domain(
         &self,
         request: &BeginLoginRequest,
-    ) -> Result<(String, Vec<u8>), TallyOwlError> {
+    ) -> Result<(BrowserForm, Vec<u8>), TallyOwlError> {
         let identity = liblinkkeys::identity_input::parse_identity_input(&request.user_domain)
             .map_err(|_| {
                 self.count("begin-failed");
@@ -287,23 +298,26 @@ impl SignIn {
         };
         let base = resolve_browser_base(dns, &identity.domain)
             .unwrap_or_else(|_| format!("https://{}", identity.domain));
-        let address =
-            build_browser_endpoint(&base, BROWSER_ROUTE_AUTHORIZE, &signed.signed_request)
-                .map_err(|e| {
-                    self.count("begin-failed");
-                    TallyOwlError::unavailable(format!(
-                        "We could not start a sign-in with {}. {e}",
-                        identity.domain
-                    ))
-                })?;
-        let address = with_username(&address, identity.username.as_deref())?;
+        let form = build_browser_form(
+            &base,
+            BROWSER_ROUTE_AUTHORIZE,
+            &signed.signed_request,
+            identity.username.as_deref(),
+        )
+        .map_err(|e| {
+            self.count("begin-failed");
+            TallyOwlError::unavailable(format!(
+                "We could not start a sign-in with {}. {e}",
+                identity.domain
+            ))
+        })?;
 
         let pending = serde_json::json!({
             "nonce": nonce,
             "domain": identity.domain,
             "callbackUrl": request.callback_url,
         });
-        Ok((address, pending.to_string().into_bytes()))
+        Ok((form, pending.to_string().into_bytes()))
     }
 
     /// Sign a request with this installation's own key.
@@ -311,7 +325,10 @@ impl SignIn {
     /// The person types a login such as `alice@example.com` or a domain, as in
     /// the domain mode. The domain is what is signed in with, and the name goes
     /// to the domain's sign-in page so the person does not type it again.
-    fn begin_local(&self, request: &BeginLoginRequest) -> Result<(String, Vec<u8>), TallyOwlError> {
+    fn begin_local(
+        &self,
+        request: &BeginLoginRequest,
+    ) -> Result<(BrowserForm, Vec<u8>), TallyOwlError> {
         let typed = liblinkkeys::identity_input::parse_identity_input(&request.user_domain)
             .map_err(|_| {
                 self.count("begin-failed");
@@ -322,13 +339,15 @@ impl SignIn {
                 ))
             })?;
         let identity = self.identity()?;
-        let (redirect, pending) = begin_local_login(BeginLocalLoginConfig::new(
+        let mut config = BeginLocalLoginConfig::new(
             &identity,
             request.callback_url.clone(),
-            typed.domain.clone(),
+            // The SDK takes the name out of it and puts it in the form.
+            request.user_domain.trim().to_string(),
             OffsetDateTime::now_utc(),
-        ))
-        .map_err(|e| {
+        );
+        config.dns = self.dns.as_deref();
+        let (redirect, pending) = begin_local_login(config).map_err(|e| {
             self.count("begin-failed");
             // A domain that cannot be reached is a moment, so this is
             // retryable; the message names the domain because the person chose
@@ -341,10 +360,7 @@ impl SignIn {
         let encoded = serde_json::to_vec(&pending).map_err(|e| {
             TallyOwlError::internal(format!("The pending sign-in could not be recorded: {e}"))
         })?;
-        Ok((
-            with_username(&redirect.redirect_url, typed.username.as_deref())?,
-            encoded,
-        ))
+        Ok((redirect.form, encoded))
     }
 
     /// Finish a sign-in with what the callback carried.
@@ -530,24 +546,31 @@ impl SignIn {
             .local_rp_identity()
             .map_err(|e| TallyOwlError::internal(e.to_string()))?
         {
-            let unreadable = match local_rp_identity_from_bytes(&bytes) {
-                Ok(identity) => return Ok(identity),
-                Err(e) => e,
-            };
-            let Some(identity) =
-                resign_stored_identity(&bytes, &self.settings.app_name, OffsetDateTime::now_utc())
-            else {
-                return Err(TallyOwlError::internal(format!(
-                    "This installation's sign-in identity could not be read. {unreadable}"
-                )));
-            };
-            self.store_identity(&identity)?;
-            self.logger.info(
-                "The sign-in identity was signed again in the current LinkKeys format. Its \
-                 fingerprint did not change.",
-                &[("fingerprint", &identity.fingerprint)],
-            );
-            return Ok(identity);
+            let loaded = load_local_rp_identity(
+                &bytes,
+                GenerateLocalRpIdentityConfig::new(
+                    self.settings.app_name.clone(),
+                    OffsetDateTime::now_utc(),
+                ),
+            )
+            .map_err(|e| {
+                TallyOwlError::internal(format!(
+                    "This installation's sign-in identity could not be read. {e}"
+                ))
+            })?;
+            if let Some(replaced) = &loaded.replaced_fingerprint {
+                self.store_identity(&loaded.identity)?;
+                self.logger.warning(
+                    "The sign-in identity had keys that LinkKeys no longer accepts, so a new one \
+                     replaced it. An administrator of each LinkKeys domain must approve the new \
+                     fingerprint.",
+                    &[
+                        ("fingerprint", &loaded.identity.fingerprint),
+                        ("replaced", replaced),
+                    ],
+                );
+            }
+            return Ok(loaded.identity);
         }
 
         let identity = generate_local_rp_identity(GenerateLocalRpIdentityConfig::new(
@@ -684,54 +707,6 @@ fn check_assertion(
     ))
 }
 
-/// An identity bundle that an earlier LinkKeys release wrote, signed again with
-/// its own keys.
-///
-/// The bundle is `LKI1 || signing key (32) || encryption key (32) || length (4)
-/// || signed descriptor`. LinkKeys v0.16.11 encodes the times in the
-/// descriptor as integers, so a descriptor of an earlier release does not
-/// decode, and LinkKeys reads no older format. The two private keys are still
-/// this installation's. A new descriptor signed with them has the same
-/// fingerprint, which is what each domain approved. A new identity would need a
-/// new approval at every domain.
-fn resign_stored_identity(
-    bytes: &[u8],
-    app_name: &str,
-    now: OffsetDateTime,
-) -> Option<LocalRpKeyMaterial> {
-    if bytes.len() < 72 || &bytes[..4] != b"LKI1" {
-        return None;
-    }
-    let signing_private_key: [u8; 32] = bytes[4..36].try_into().ok()?;
-    let encryption_private_key: [u8; 32] = bytes[36..68].try_into().ok()?;
-    let signing_public_key = ed25519_dalek::SigningKey::from_bytes(&signing_private_key)
-        .verifying_key()
-        .to_bytes();
-    let encryption_public_key =
-        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(encryption_private_key))
-            .to_bytes();
-    let descriptor = liblinkkeys::local_rp::build_local_rp_descriptor(
-        app_name,
-        None,
-        &signing_public_key,
-        &encryption_public_key,
-        liblinkkeys::crypto::AeadSuite::all_supported(),
-        now,
-        now + linkkeys_local_rp::DEFAULT_LIFETIME,
-    );
-    let fingerprint = descriptor.fingerprint.clone();
-    let signed =
-        liblinkkeys::local_rp::sign_local_rp_descriptor(&descriptor, &signing_private_key).ok()?;
-    Some(LocalRpKeyMaterial {
-        signing_private_key,
-        signing_public_key,
-        encryption_private_key,
-        encryption_public_key,
-        descriptor: signed,
-        fingerprint,
-    })
-}
-
 /// The bytes of an encoded `Rp` request, or a sentence for the log. The
 /// generated LinkKeys encoders return a `Result`; these requests carry text
 /// only, so an error is a defect in the generated code.
@@ -739,21 +714,9 @@ fn encoded<E: std::fmt::Display>(op: &str, payload: Result<Vec<u8>, E>) -> Resul
     payload.map_err(|e| format!("The Rp/{op} request could not be encoded: {e}"))
 }
 
-/// The sign-in address with the person's name on it, so their domain's page
-/// asks only for what proves who they are. A domain typed on its own adds
-/// nothing.
-fn with_username(address: &str, username: Option<&str>) -> Result<String, TallyOwlError> {
-    let Some(username) = username else {
-        return Ok(address.to_string());
-    };
-    let mut address = url::Url::parse(address)
-        .map_err(|e| TallyOwlError::internal(format!("The sign-in address is not a URL: {e}")))?;
-    address.query_pairs_mut().append_pair("username", username);
-    Ok(address.into())
-}
-
 /// Whether the browser came back to the configured callback: the same scheme,
-/// host, port, and path. The query differs, because it carries the token.
+/// host, port, and path. The query can differ: a LinkKeys server from before the
+/// form `POST` puts the token there.
 fn same_address(arrived: &str, configured: &str) -> bool {
     match (url::Url::parse(arrived), url::Url::parse(configured)) {
         (Ok(arrived), Ok(configured)) => {
@@ -898,22 +861,6 @@ mod tests {
     }
 
     #[test]
-    fn a_login_puts_its_name_on_the_sign_in_address_and_a_domain_does_not() {
-        // The person typed `alice@example.com` once. Their domain's page must
-        // not ask for the name again, in either mode.
-        let address = "https://example.com/auth/authorize?signed_request=abc";
-        assert_eq!(
-            with_username(address, Some("alice")).expect("an address"),
-            "https://example.com/auth/authorize?signed_request=abc&username=alice"
-        );
-        assert_eq!(with_username(address, None).expect("an address"), address);
-        // A name is a query value, not part of the query.
-        assert!(with_username(address, Some("a&b=c"))
-            .expect("an address")
-            .ends_with("&username=a%26b%3Dc"));
-    }
-
-    #[test]
     fn a_callback_this_installation_did_not_configure_is_refused() {
         // Without this a caller could begin a login that comes back to an
         // address they chose, and the token would arrive there.
@@ -939,40 +886,58 @@ mod tests {
     }
 
     #[test]
-    fn an_identity_an_earlier_release_stored_is_signed_again_with_the_same_keys() {
-        // LinkKeys v0.16.11 does not decode a descriptor of an earlier
-        // release. A garbled descriptor stands in for one here: the keys in
-        // front of it are what the head keeps.
-        let service = sign_in("identity-resign", true, &["example.com"]);
-        let first = service.identity().unwrap();
-        let mut old = local_rp_identity_to_bytes(&first).unwrap()[..72].to_vec();
-        old[68..72].copy_from_slice(&3u32.to_be_bytes());
+    fn an_identity_with_classical_keys_is_replaced_once() {
+        // `LKI1` is a bundle from before the post-quantum release: two seeds,
+        // then a descriptor. No LinkKeys domain accepts its keys.
+        let service = sign_in("identity-classical", true, &["example.com"]);
+        let mut old = b"LKI1".to_vec();
+        old.extend_from_slice(&[7u8; 64]);
+        old.extend_from_slice(&3u32.to_be_bytes());
         old.extend_from_slice(&[0xa1, 0x61, 0x78]);
-        assert!(local_rp_identity_from_bytes(&old).is_err());
         service.store.catalog().put_local_rp_identity(&old).unwrap();
 
-        let again = service.identity().unwrap();
-        // The fingerprint is what each domain approved, so it must not change.
-        assert_eq!(again.fingerprint, first.fingerprint);
-        assert_eq!(again.signing_public_key, first.signing_public_key);
-        assert_eq!(again.encryption_public_key, first.encryption_public_key);
-        // The new bundle is stored and reads back as it is.
+        let first = service.identity().unwrap();
         let stored = service
             .store
             .catalog()
             .local_rp_identity()
             .unwrap()
             .unwrap();
+        assert_eq!(stored, local_rp_identity_to_bytes(&first).unwrap());
+        // Each domain approves the new fingerprint, so it must not change again.
+        assert_eq!(service.identity().unwrap().fingerprint, first.fingerprint);
+    }
+
+    #[test]
+    fn an_identity_that_does_not_read_is_an_error_and_is_kept() {
+        // Damage is not an old format. A new identity here would lose the
+        // approval of every domain.
+        let service = sign_in("identity-damaged", true, &["example.com"]);
+        service
+            .store
+            .catalog()
+            .put_local_rp_identity(b"nonsense")
+            .unwrap();
+        assert!(service.identity().is_err());
         assert_eq!(
-            local_rp_identity_from_bytes(&stored).unwrap().fingerprint,
-            first.fingerprint
+            service.store.catalog().local_rp_identity().unwrap(),
+            Some(b"nonsense".to_vec())
         );
     }
 
     #[test]
-    fn bytes_that_are_not_an_identity_bundle_are_not_signed_again() {
+    fn a_local_sign_in_posts_its_request_and_the_name() {
+        let mut service = sign_in("local-begin", true, &["example.com"]);
+        service.dns = Some(Arc::new(FakeDns(HashMap::new())));
+        let begun = service.begin(begin_request(" alice@Example.com ")).unwrap();
+        assert_eq!(begun.redirect_url, "https://example.com/auth/local-rp");
+        assert_eq!(begun.username.as_deref(), Some("alice"));
+        // The contract gives the field 65536 characters.
+        let request = begun.signed_request.expect("a signed request");
         assert!(
-            resign_stored_identity(b"nonsense", "TallyOwl", OffsetDateTime::now_utc()).is_none()
+            request.len() > 4096 && request.len() < 65536,
+            "{}",
+            request.len()
         );
     }
 
@@ -1070,8 +1035,8 @@ mod tests {
     // ---- Domain mode -------------------------------------------------------
     //
     // The RP server is answered in process: each test says what each `Rp`
-    // operation replies, and reads what the head sent. The pinned TLS under it
-    // is `linkkeys-rpc-client`'s, and LinkKeys tests that.
+    // operation replies, and reads what the head sent. `linkkeys_rp.rs` tests
+    // the connection under it.
 
     use liblinkkeys::generated::types::{
         ApplicationRef, RpDecryptResponse, RpSignResponse, RpVerifyResponse,
@@ -1203,7 +1168,7 @@ mod tests {
         CompleteLoginRequest {
             login_id: login_id.into(),
             encrypted_token: "TOKEN".into(),
-            arrived_url: "https://tallyowl.example/sign-in/callback?encrypted_token=TOKEN".into(),
+            arrived_url: "https://tallyowl.example/sign-in/callback".into(),
         }
     }
 
@@ -1219,8 +1184,10 @@ mod tests {
         let begun = service.begin(begin_request("alice@Example.com")).unwrap();
         assert_eq!(
             begun.redirect_url,
-            "https://login.example.com/lk/auth/authorize?signed_request=SIGNED&username=alice"
+            "https://login.example.com/lk/auth/authorize"
         );
+        assert_eq!(begun.signed_request.as_deref(), Some("SIGNED"));
+        assert_eq!(begun.username.as_deref(), Some("alice"));
 
         let sent = decode_rp_sign_request(&rp.sent("sign-request")[0]).unwrap();
         assert_eq!(
@@ -1241,10 +1208,9 @@ mod tests {
     fn a_domain_with_no_browser_record_serves_the_page_itself() {
         let (service, _) = domain_sign_in("domain-fallback", &[]);
         let begun = service.begin(begin_request("example.com")).unwrap();
-        assert_eq!(
-            begun.redirect_url,
-            "https://example.com/auth/authorize?signed_request=SIGNED"
-        );
+        assert_eq!(begun.redirect_url, "https://example.com/auth/authorize");
+        assert_eq!(begun.signed_request.as_deref(), Some("SIGNED"));
+        assert_eq!(begun.username, None);
     }
 
     #[test]

@@ -27,6 +27,7 @@ import { eventBreakdown, eventTrend, metricNames, metricRate } from "./queries.t
 import {
   begin,
   complete,
+  depart,
   forgetSession,
   rememberLoginName,
   rememberedLoginName,
@@ -49,6 +50,8 @@ export interface Options {
   readonly memory?: Storage;
   readonly root: HTMLElement;
   readonly location: string;
+  /// The token that the browser posted to the callback, if it did.
+  readonly postedToken?: string;
   readonly callbackUrl: string;
   /// The project to draw. When the host names none, the dashboard asks the head
   /// which projects this session can read and draws the first.
@@ -83,7 +86,7 @@ export async function render(options: Options): Promise<void> {
   root.replaceChildren();
 
   try {
-    const signedIn = await complete(control, storage, options.location);
+    const signedIn = await complete(control, storage, options.location, options.postedToken);
     if (signedIn === undefined) {
       control.withSession(heldSession(storage));
     }
@@ -346,9 +349,7 @@ function signInPrompt(options: Options, notice?: string): HTMLElement {
     const name = valueOf(login).trim();
     rememberLoginName(options.memory, name, (keep as HTMLElement & { checked?: boolean }).checked === true);
     begin(options.control, options.storage, name, options.callbackUrl)
-      .then((redirect) => {
-        globalThis.location.assign(redirect);
-      })
+      .then(depart)
       .catch((cause) => {
         forgetSession(options.storage);
         form.append(view.failure(readable(cause)));
@@ -501,6 +502,8 @@ export async function start(): Promise<void> {
     memory: longLived(),
     root,
     location: globalThis.location.href,
+    postedToken:
+      document.querySelector('meta[name="tallyowl-encrypted-token"]')?.getAttribute("content") ?? undefined,
     callbackUrl: `${globalThis.location.origin}${path}`,
     now: () => Date.now(),
     readiness: async () => {

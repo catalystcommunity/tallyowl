@@ -7302,3 +7302,30 @@ moved from 0.6.0 to 0.6.1. Corndogs 0.8.1 is built with csilgen 0.3.3.
 
 **Cost to change:** cheap.
 
+
+## L206. LinkKeys post-quantum release
+
+**Phase:** after 0.5.2
+**Decision:** on 2026-12-22, the three LinkKeys crates moved to the
+post-quantum release (ML-DSA-65 signatures, X-Wing encryption):
+
+- `TcpRpCaller` calls the RP server through `BoundConnection`. The TLS
+  certificate proves nothing now. The server signs the TLS exporter with its
+  domain key, and the client checks that signature before it sends a request.
+- `BeginLoginResponse` carries `signed_request` and `username`, and the
+  dashboard posts them to `redirect_url`. A signed request is larger than the
+  4096 characters of `redirect_url`, and too large for many proxies.
+- The callback path accepts `POST`. The head writes the token into a `meta`
+  element of the document, because a page cannot read the body it was loaded
+  with. The pending login ID stays in `sessionStorage`, so there is no cookie
+  that a cross-site `POST` could lose. A `GET` callback still works.
+- `resign_stored_identity` (L204) is gone. LinkKeys refuses classical keys, so
+  `load_local_rp_identity` makes a new identity in its place. A bundle that is
+  damaged is an error and is not replaced.
+
+**Why the token goes through the document.** The head could complete the
+sign-in itself on the `POST`, but it does not know which tab began the sign-in
+without a cookie. The document gives the token back to the tab that holds the
+login ID, and the control contract does not change its shape.
+
+**Cost to change:** cheap.

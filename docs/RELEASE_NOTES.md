@@ -13,6 +13,24 @@ release job changes that heading to the version and the date of the release
 (`./tools.sh release stamp`). Do not write a version in the heading: the
 release job computes the version from the commits.
 
+## Not released yet
+
+- **LinkKeys sign-in uses post-quantum cryptography.** Upgrade the LinkKeys RP
+  server first. Then upgrade TallyOwl, with the old and the new `fp=` values in
+  `linkkeys.rp.fingerprints`. Sign-ins fail between the two upgrades, because
+  neither release can call the other. Sessions that exist continue. See
+  DEPLOYMENT.md for the steps.
+- The browser goes to a LinkKeys domain, and comes back from it, with a form
+  `POST`. A gateway in front of the dashboard must permit `POST` on the
+  callback path.
+- In `local` mode, the head makes a new sign-in identity at the first sign-in.
+  Each LinkKeys domain must approve the new fingerprint.
+- `BeginLoginResponse` has two new optional fields, `signed_request` and
+  `username`. A client that starts a sign-in itself must post them to
+  `redirect_url`.
+- `serde_json` has the version that fixes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
+
 ## 0.5.2 — 2026-12-03
 
 - Release jobs now write version commits, tags, and Helm charts through VCSStar.

@@ -540,6 +540,26 @@ func (v *BeginLoginResponse) Validate() error {
 	if len(v.RedirectUrl) > 4096 {
 		return fmt.Errorf("field 'RedirectUrl' must have at most 4096 elements")
 	}
+	if v.SignedRequest != nil {
+		if len((*v.SignedRequest)) < 1 {
+			return fmt.Errorf("field 'SignedRequest' must have at least 1 elements")
+		}
+	}
+	if v.SignedRequest != nil {
+		if len((*v.SignedRequest)) > 65536 {
+			return fmt.Errorf("field 'SignedRequest' must have at most 65536 elements")
+		}
+	}
+	if v.Username != nil {
+		if len((*v.Username)) < 1 {
+			return fmt.Errorf("field 'Username' must have at least 1 elements")
+		}
+	}
+	if v.Username != nil {
+		if len((*v.Username)) > 253 {
+			return fmt.Errorf("field 'Username' must have at most 253 elements")
+		}
+	}
 	if len(v.LoginId) < 1 {
 		return fmt.Errorf("field 'LoginId' must have at least 1 elements")
 	}

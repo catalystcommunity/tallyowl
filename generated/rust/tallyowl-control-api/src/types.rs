@@ -1439,6 +1439,10 @@ impl BeginLoginRequest {
 pub struct BeginLoginResponse {
     /// constraint: size in 1..=4096
     pub redirect_url: String,
+    /// constraint: size in 1..=65536
+    pub signed_request: Option<String>,
+    /// constraint: size in 1..=253
+    pub username: Option<String>,
     /// constraint: size in 1..=64
     pub login_id: String,
     pub expires_at: Timestamp,
@@ -1453,6 +1457,22 @@ impl BeginLoginResponse {
                 return Err(ValidationError {
                     field: "redirect_url".to_string(),
                     message: "length must be in 1..=4096".to_string(),
+                });
+            }
+        }
+        if let Some(v) = &self.signed_request {
+            if v.is_empty() || v.len() > 65536usize {
+                return Err(ValidationError {
+                    field: "signed_request".to_string(),
+                    message: "length must be in 1..=65536".to_string(),
+                });
+            }
+        }
+        if let Some(v) = &self.username {
+            if v.is_empty() || v.len() > 253usize {
+                return Err(ValidationError {
+                    field: "username".to_string(),
+                    message: "length must be in 1..=253".to_string(),
                 });
             }
         }

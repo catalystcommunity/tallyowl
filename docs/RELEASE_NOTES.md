@@ -13,7 +13,7 @@ release job changes that heading to the version and the date of the release
 (`./tools.sh release stamp`). Do not write a version in the heading: the
 release job computes the version from the commits.
 
-## Not released yet
+## 0.5.3 — 2026-12-23
 
 - **LinkKeys sign-in uses post-quantum cryptography.** Upgrade the LinkKeys RP
   server first. Then upgrade TallyOwl, with the old and the new `fp=` values in
